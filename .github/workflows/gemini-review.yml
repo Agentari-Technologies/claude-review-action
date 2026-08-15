@@ -240,6 +240,7 @@ jobs:
           RESULT_FILE=/tmp/gemini-result.json
 
           HTTP_CODE=""
+          PAYLOAD_OK=""
           for attempt in 1 2 3; do
             HTTP_CODE=$(curl -s -w "%{http_code}" -o "$RESULT_FILE" \
               "$API_URL" \
@@ -260,7 +261,21 @@ jobs:
             )
 
             if [ "$HTTP_CODE" = "200" ]; then
-              break
+              # A 200 only means the envelope arrived. The review itself is the model's
+              # generated text *inside* that envelope, and that text is what the next step
+              # parses. responseMimeType asks for JSON but does not constrain decoding, so
+              # the model can still emit a raw backslash while quoting code: a regex like
+              # /[^\d]/ becomes an invalid \d escape once it sits inside a JSON string, and
+              # the envelope then parses while the payload does not. Validate here, where a
+              # retry is still possible, instead of letting "Post review comment" die on
+              # JSONDecodeError: Invalid \escape (an API error envelope is left to the
+              # parser below, which reports the message properly).
+              if python3 -c "import json,sys; e=json.load(open(sys.argv[1])); sys.exit(0) if 'error' in e else json.loads(e['candidates'][0]['content']['parts'][0]['text'])" "$RESULT_FILE" 2>/dev/null; then
+                PAYLOAD_OK=1
+                break
+              fi
+              echo "Gemini returned 200 but the review payload is not valid JSON (attempt ${attempt}/3); retrying"
+              [ "$attempt" -lt 3 ] && sleep $((5 * attempt))
             elif [ "$HTTP_CODE" = "429" ] || [ "$HTTP_CODE" = "503" ]; then
               [ "$attempt" -lt 3 ] && sleep $((5 * attempt))
             else
@@ -277,6 +292,14 @@ jobs:
           if [ "$HTTP_CODE" != "200" ]; then
             echo "Gemini API failed after 3 attempts (last HTTP ${HTTP_CODE}):"
             cat "$RESULT_FILE"
+            exit 1
+          fi
+
+          # Three 200s that never carried parseable review JSON. Named here so the log
+          # says what happened instead of showing a traceback from the next step.
+          if [ -z "$PAYLOAD_OK" ]; then
+            echo "Gemini returned 200 three times but never valid review JSON. Last response:"
+            head -c 2000 "$RESULT_FILE"
             exit 1
           fi
 
